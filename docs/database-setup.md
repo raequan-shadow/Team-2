@@ -95,7 +95,9 @@ the React availability hook.
 The hook maps the response fields into the existing
 deck view model.
 
-`GET /api/spots` separately queries individual spaces.
+`GET /api/spots` separately queries individual spaces
+and combines existing occupancy information with active
+parking sessions, as documented in Section 10.
 
 The database is initially seeded from demo CSV data.
 
@@ -250,7 +252,8 @@ sqlite3 database/smartpark.db ".backup 'database/smartpark.before-sessions.db'"
 ```
 
 If using a custom `DB_PATH`, back up the configured
-database instead.
+database instead. Use a different backup filename if
+a previous backup already exists.
 
 Run the migration:
 
@@ -331,7 +334,8 @@ parking data while extending the database schema.
 Issue #41 establishes persistent parking-session storage.
 
 Backend API endpoints, availability verification, and
-parking-session management are addressed in Issue #42.
+parking-session management are implemented under Issue #42
+and documented in Section 10.
 
 Prevention of conflicting active parking-space assignments
 is addressed in Issue #43.
@@ -347,3 +351,550 @@ manual testing procedures, and documentation.
 
 The implementation was reviewed and manually validated
 against the existing SmartPark database.
+
+## 10. Parking Session API and Availability Verification (Sprint 3)
+
+Related GitHub Issue: #42 — Implement Flask endpoints to validate
+parking-space availability and create/retrieve persistent sessions.
+
+### Purpose
+
+Building on the persistent storage introduced in Issue #41,
+the Flask backend now provides endpoints to create, retrieve,
+and end parking sessions.
+
+Previously, the frontend maintained parking-session information
+through local React state. This meant that session information
+was not persistently managed or independently verified by
+the backend.
+
+The new implementation moves parking-session validation and
+storage into the backend, reducing reliance on frontend-only
+availability checks.
+
+### Implementation File
+
+The parking-session endpoints and updated parking-spot
+availability logic are implemented in:
+
+`v2/backend/app.py`
+
+The implementation uses the existing SQLAlchemy database
+connection and the `ParkingSession` model introduced in
+Issue #41.
+
+No additional database tables or schema changes were
+required for Issue #42.
+
+### API Endpoints
+
+| Method | Endpoint | Purpose | Success Response |
+|---|---|---|---|
+| POST | `/api/sessions` | Validate availability and create a parking session | 201 Created |
+| GET | `/api/sessions/<session_id>` | Retrieve an existing parking session | 200 OK |
+| PATCH | `/api/sessions/<session_id>/end` | End an active parking session | 200 OK |
+| GET | `/api/spots` | Retrieve session-aware parking spot availability | 200 OK |
+
+### Parking Session Creation
+
+The `POST /api/sessions` endpoint accepts a JSON request
+containing the selected parking spot and parking deck.
+
+Example request body:
+
+```json
+{
+  "spot_id": "1A-02",
+  "deck_id": "D01"
+}
+```
+
+Before creating a parking session, the backend:
+
+1. Verifies that the request contains a valid JSON object.
+2. Validates that `spot_id` and `deck_id` are non-empty strings.
+3. Checks whether the selected parking spot exists within
+   the specified parking deck.
+4. Checks whether the parking spot is already occupied.
+5. Checks whether an active parking session already exists
+   for the selected spot and deck.
+6. Creates a parking-session record if all validation
+   checks pass.
+7. Commits the new record to SQLite.
+8. Returns the stored session information with HTTP
+   status 201 Created.
+
+Both `spot_id` and `deck_id` are required because parking
+spot labels can repeat across different parking decks.
+
+The backend generates the session ID and start timestamp.
+Timestamps are stored in ISO 8601 format using UTC.
+
+A newly created session contains a NULL `ended_at` value,
+indicating that the session is active.
+
+Example successful response:
+
+```json
+{
+  "session_id": 1,
+  "spot_id": "1A-02",
+  "deck_id": "D01",
+  "started_at": "2026-11-28T21:10:47.471677+00:00",
+  "ended_at": null
+}
+```
+
+### Parking Session Retrieval
+
+The `GET /api/sessions/<session_id>` endpoint retrieves
+a previously stored parking session using its integer
+session ID.
+
+The endpoint returns the session ID, parking spot ID,
+parking deck ID, start timestamp, and end timestamp.
+
+If the requested session exists, the backend returns
+HTTP status 200 OK.
+
+If the requested numeric session ID does not exist,
+the backend returns HTTP status 404 Not Found with
+a controlled JSON error response.
+
+The retrieval endpoint does not modify the stored record.
+
+### Parking Session Ending
+
+The `PATCH /api/sessions/<session_id>/end` endpoint
+supports the existing simulated tap-out workflow.
+
+Although session ending is not explicitly listed in the
+acceptance criteria for Issue #42, it was implemented
+to support the complete parking-session lifecycle.
+
+The endpoint does not require a request body.
+
+Before ending a session, the backend verifies that:
+
+- The requested parking session exists.
+- The parking session has not already ended.
+
+If both conditions are satisfied, the backend generates
+an ending timestamp and commits the updated record
+to SQLite.
+
+A successful request returns HTTP status 200 OK
+and the updated parking-session information.
+
+Repeated requests to end an already completed session
+return HTTP status 409 Conflict.
+
+Completed sessions are retained in the database rather
+than deleted. This preserves parking-session history
+and allows a parking spot to be assigned again when
+it is available.
+
+### Request Validation and Controlled HTTP Responses
+
+| HTTP Status | Condition |
+|---|---|
+| 200 OK | Session successfully retrieved or ended |
+| 201 Created | New parking session successfully created |
+| 400 Bad Request | Invalid JSON body, missing required fields, blank identifiers, or incorrect field types |
+| 404 Not Found | Parking spot or requested numeric parking session does not exist |
+| 409 Conflict | Parking spot is occupied, an active session already exists, or the requested session has already ended |
+| 503 Service Unavailable | SQLAlchemy database error handled by the existing API error handler |
+
+The existing SQLAlchemy error handler remains in place
+to provide controlled responses when database operations
+fail.
+
+A database failure was not deliberately induced during
+the Issue #42 manual testing.
+
+### Session-Aware Parking Spot Availability
+
+During manual integration testing, an availability
+inconsistency was identified between the new parking-session
+functionality and the existing parking-spot endpoint.
+
+The original `GET /api/spots` endpoint only considered
+the `occupied` value stored in the `parking_spots` table.
+
+As a result, a parking spot could have an active parking
+session while the availability endpoint continued to
+report that spot as available.
+
+This could cause the frontend to display a spot as
+available even though the session creation endpoint
+would reject another parking request.
+
+The `get_spots()` function was updated to consider both:
+
+- Existing parking-spot occupancy information.
+- Active parking sessions stored in `parking_sessions`.
+
+A parking spot is reported as occupied if either condition
+indicates that the spot is unavailable.
+
+| Existing Occupancy | Active Session | API Occupied Value |
+|---|---|---|
+| 0 | No | 0 |
+| 1 | No | 1 |
+| 0 | Yes | 1 |
+| 1 | Yes | 1 |
+
+Active sessions are identified using the combination
+of `spot_id` and `deck_id`.
+
+This prevents a parking session in one deck from
+incorrectly affecting a parking spot with the same
+identifier in another deck.
+
+The updated implementation preserves the existing
+integer occupancy response format.
+
+It does not overwrite the original occupancy values
+or modify the occupancy simulator.
+
+When a parking session ends, the spot becomes available
+again only if the underlying parking occupancy data
+also indicates that the spot is unoccupied.
+
+Deck-level occupancy totals are not recalculated by
+the session creation or ending endpoints.
+
+### Independent Manual Testing Environment
+
+Manual testing was performed on November 28, 2026,
+using a separate temporary SQLite database.
+
+The purpose of using a temporary database was to
+avoid introducing test parking sessions into the
+working SmartPark database.
+
+Before testing, the existing database was copied
+using the SQLite backup command.
+
+From the repository root, with the Python virtual
+environment activated and the normal backend stopped:
+
+```bash
+cd v2
+sqlite3 database/smartpark.db ".backup '/tmp/smartpark_issue42_test.db'"
+```
+
+The temporary database was verified to contain:
+
+```text
+parking_decks
+parking_sessions
+parking_spots
+```
+
+The backend was then started using the temporary
+database path:
+
+```bash
+DB_PATH=/tmp/smartpark_issue42_test.db python backend/app.py
+```
+
+The database configuration override was verified before
+starting the test backend.
+
+This approach allowed the backend to use the temporary
+database without modifying the existing `.env` file.
+
+All manual API requests were executed from a separate
+terminal while the Flask backend was running.
+
+When repeating these tests, use a fresh temporary
+database filename and ensure that the source database
+already contains the migrated parking-session table.
+
+### Manual API Testing Commands
+
+The following commands demonstrate how the parking-session
+endpoints can be independently tested.
+
+Select an unoccupied parking spot that does not already
+have an active session before running the creation test.
+
+Replace the example session ID with the actual ID returned
+by the creation endpoint when necessary.
+
+#### Create a parking session
+
+```bash
+curl -i -X POST http://127.0.0.1:5000/api/sessions \
+  -H "Content-Type: application/json" \
+  -d '{"spot_id":"1A-02","deck_id":"D01"}'
+```
+
+#### Retrieve a parking session
+
+```bash
+curl -i http://127.0.0.1:5000/api/sessions/1
+```
+
+#### End a parking session
+
+```bash
+curl -i -X PATCH http://127.0.0.1:5000/api/sessions/1/end
+```
+
+#### Retrieve parking spot availability
+
+```bash
+curl -i "http://127.0.0.1:5000/api/spots?deckId=D01"
+```
+
+#### Verify persistent parking-session records
+
+```bash
+sqlite3 -header -column /tmp/smartpark_issue42_test.db "SELECT * FROM parking_sessions;"
+```
+
+#### Verify backend health
+
+```bash
+curl -i http://127.0.0.1:5000/api/health
+```
+
+After completing temporary database testing, stop the
+test backend using Ctrl+C before restarting the normal
+backend with its usual database configuration.
+
+### Manual Testing Results
+
+| Test | Observed Result | Status |
+|---|---|---|
+| Create valid parking session | Session 1 created and stored in SQLite | Pass |
+| Repeat creation for a spot with an active session | 409 Conflict | Pass |
+| Request nonexistent parking spot | 404 Not Found | Pass |
+| Request occupied parking spot | 409 Conflict | Pass |
+| Submit request with missing deck_id | 400 Bad Request | Pass |
+| Submit numeric spot_id | 400 Bad Request | Pass |
+| Submit malformed JSON | 400 Bad Request | Pass |
+| Verify database after rejected requests | Only the original valid session remained | Pass |
+| Retrieve existing parking session | 200 OK with matching stored information | Pass |
+| Retrieve nonexistent parking session | 404 Not Found | Pass |
+| End active parking session | 200 OK with ending timestamp | Pass |
+| Repeat session ending request | 409 Conflict | Pass |
+| End nonexistent parking session | 404 Not Found | Pass |
+| Verify ending timestamp persistence | Original ending timestamp preserved in SQLite | Pass |
+| Reassign released parking spot | 201 Created with new session ID 2 | Pass |
+| Verify parking-session history | Completed session 1 and active session 2 retained | Pass |
+| Verify availability before integration fix | Active parking spot incorrectly returned occupied: 0 | Integration gap identified |
+| Verify availability after integration fix | Active parking spot returned occupied: 1 | Pass |
+| Verify availability after tap-out | Released unoccupied spot returned occupied: 0 | Pass |
+| Verify existing occupied parking spot | Existing occupied spot continued to return occupied: 1 | Pass |
+| Verify existing deck endpoint | Six parking decks returned | Pass |
+| Verify existing parking spot endpoint | All 96 parking spots returned | Pass |
+| Verify backend health | 200 OK with database connected | Pass |
+| Final Python syntax verification | No syntax errors detected | Pass |
+
+### Parking Session Lifecycle Verification
+
+Parking spot `1A-02` in deck `D01` was used to verify
+session creation, retrieval, ending, and reassignment.
+
+The first parking session was successfully created
+and stored in SQLite.
+
+After ending the first session, the same parking spot
+was successfully assigned again using a new session ID.
+
+Both records remained in the database, confirming
+that completed parking sessions are preserved.
+
+The availability endpoint was also verified to report
+the selected parking spot as occupied while an active
+session existed and available again after the session
+ended, provided the underlying occupancy value was zero.
+
+Parking spot `1A-01` in deck `D01` was used to verify
+that existing occupied parking spots continued to be
+reported as occupied.
+
+### Regression Testing
+
+Regression testing was performed to ensure that the
+new parking-session implementation did not disrupt
+existing backend functionality.
+
+The following results were verified:
+
+- All six parking deck records remained accessible.
+- All 96 parking spot records remained accessible.
+- Existing occupied parking spots continued to be
+  reported as occupied.
+- The Main Deck retained its expected capacity and
+  occupancy information.
+- The existing backend health endpoint returned
+  HTTP status 200 OK.
+- The database connection remained operational.
+
+The Main Deck returned the following values:
+
+| Field | Observed Value |
+|---|---|
+| Deck ID | D01 |
+| Total Capacity | 300 |
+| Occupied Spaces | 45 |
+| Available Spaces | 255 |
+| Occupancy | 15% |
+
+After removing unused code, the final implementation
+was checked using:
+
+```bash
+python -m py_compile v2/backend/app.py
+```
+
+The command completed without errors.
+
+The runtime regression checks were performed before
+the final removal of inactive code. The syntax check
+was performed after that cleanup.
+
+These results represent independent manual API and
+SQLite testing. They do not represent automated
+integration test-suite results.
+
+### Engineering Decisions
+
+#### Backend Availability Validation
+
+Parking availability is independently verified by
+the Flask backend rather than relying exclusively
+on frontend state.
+
+This ensures that ordinary invalid requests and
+requests for unavailable parking spaces are rejected
+before a new parking-session record is created.
+
+#### Composite Parking Spot Identification
+
+Both `spot_id` and `deck_id` are used when validating
+parking spots and checking active parking sessions.
+
+This preserves the corrected parking-spot identification
+structure and prevents cross-deck identification errors.
+
+#### Persistent Parking Session History
+
+Completed parking sessions are retained in SQLite
+instead of being deleted during tap-out.
+
+This preserves historical parking-session information
+and supports future session retrieval.
+
+#### Session Ending Endpoint
+
+A PATCH endpoint was introduced to support the
+existing simulated tap-out functionality.
+
+This allows parking sessions to transition from active
+to completed while preserving their original records.
+
+#### Session-Aware Availability
+
+The availability endpoint combines existing occupancy
+information with active parking-session information.
+
+This approach was selected instead of directly
+overwriting parking-spot occupancy values because
+the existing occupancy simulator independently
+manages those values.
+
+Separating session state from simulated occupancy
+reduces interference between the two backend features.
+
+#### Temporary Database Testing
+
+A separate SQLite database was used to independently
+verify the new endpoints without adding test records
+to the working SmartPark database.
+
+### Acceptance Criteria Verification
+
+| Issue #42 Acceptance Criterion | Implementation and Verification |
+|---|---|
+| Implement session creation and retrieval endpoints | POST and GET endpoints implemented and manually tested |
+| Validate required request fields and spot identifiers | Required fields, field types, malformed JSON, and nonexistent identifiers checked |
+| Reject nonexistent or unavailable spots | Controlled 404 and 409 responses verified |
+| Persist valid sessions and return controlled HTTP responses | Session records and timestamps verified directly in SQLite |
+| Independently test implemented endpoints | Manual API and database tests performed using a temporary SQLite database |
+
+The implementation also includes session ending and
+session-aware parking-spot availability to support
+the existing parking workflow.
+
+### Implementation Scope and Remaining Limitations
+
+Issue #42 implements and manually verifies:
+
+- Parking-session creation.
+- Parking-session retrieval.
+- Backend request validation.
+- Parking-spot availability verification.
+- Persistent parking-session storage.
+- Controlled HTTP error responses.
+- Parking-session ending.
+- Session-aware parking-spot availability.
+- Existing backend functionality regression checks.
+
+The current implementation checks for existing active
+parking sessions before creating new sessions.
+
+However, this application-level check does not provide
+an atomic database-backed guarantee against simultaneous
+parking requests.
+
+Database-backed conflict prevention, transaction
+handling, and overlapping-request testing remain
+part of Issue #43.
+
+The current prototype does not authenticate users
+or verify ownership of individual parking sessions.
+Session retrieval and ending use numeric session IDs.
+
+The creation endpoint validates individual parking-spot
+occupancy and active sessions. It does not independently
+validate deck-level sensor freshness or availability flags.
+
+Deck-level aggregate occupancy totals are not
+recalculated from the sampled individual parking spots.
+
+The existing health endpoint verifies access to the
+parking deck and parking spot tables. It does not
+independently verify the parking-session table.
+
+Existing databases must contain the `parking_sessions`
+table before using the updated parking-spot and
+parking-session endpoints.
+
+Frontend integration of the new parking-session endpoints,
+browser-level verification, and automated integration
+testing remain separate implementation tasks.
+
+The parking-session API is therefore implemented and
+manually verified at the backend level, but complete
+end-to-end frontend integration and concurrent assignment
+protection have not yet been verified.
+
+### AI Assistance
+
+ChatGPT was used to assist with Flask endpoint design,
+request validation, HTTP response handling, parking-session
+lifecycle management, availability integration, manual
+testing procedures, interpretation of test results,
+and documentation.
+
+The implementation was reviewed and manually tested
+against a separate SmartPark SQLite database.
+
+Documented testing results reflect observed manual
+test outcomes. Remaining limitations and pending
+implementation tasks are identified separately.
