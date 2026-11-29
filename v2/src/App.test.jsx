@@ -17,9 +17,39 @@ const apiDecks = [
 ];
 
 function mockFetch(ok = true, body = apiDecks) {
-  globalThis.fetch = vi.fn(url => Promise.resolve(url.includes('spots')
-    ? jsonResponse(spotsApiFromCsv(spotsCsv))
-    : jsonResponse(body, ok)));
+  globalThis.fetch = vi.fn((url, options = {}) => {
+    const method = options.method || 'GET';
+
+    // Create a parking session when the driver taps in.
+    if (url.includes('/api/sessions') && method === 'POST') {
+      return Promise.resolve(jsonResponse({
+        session_id: 123,
+        spot_id: '1A-02',
+        deck_id: 'D01',
+        started_at: '2026-11-28T10:00:00.000Z',
+        ended_at: null,
+      }));
+    }
+
+    // End the parking session when the driver taps out.
+    if (url.includes('/api/sessions/123/end') && method === 'PATCH') {
+      return Promise.resolve(jsonResponse({
+        session_id: 123,
+        spot_id: '1A-02',
+        deck_id: 'D01',
+        started_at: '2026-11-28T10:00:00.000Z',
+        ended_at: '2026-11-28T10:00:30.000Z',
+      }));
+    }
+
+    // Return individual parking spots.
+    if (url.includes('spots')) {
+      return Promise.resolve(jsonResponse(spotsApiFromCsv(spotsCsv)));
+    }
+
+    // Return parking deck information.
+    return Promise.resolve(jsonResponse(body, ok));
+  });
 }
 
 const cards = () => screen.getAllByRole('heading', { level: 3 }).map(h => h.textContent);
@@ -29,6 +59,7 @@ beforeEach(() => {
   mockFetch();
   window.scrollTo = vi.fn();
 });
+
 afterEach(() => vi.useRealTimers());
 
 test('shows every deck with capacity, available spaces and totals', async () => {
@@ -42,7 +73,10 @@ test('shows every deck with capacity, available spaces and totals', async () => 
   expect(within(card('East Deck 2')).getByText('Limited spaces')).toBeTruthy();
   expect(screen.getByText('1,173')).toBeTruthy(); // 255+20+90+560+240+8
   expect(screen.getByText('6/6')).toBeTruthy();
-  expect(fetch).toHaveBeenCalledWith('http://127.0.0.1:5000/api/decks', expect.objectContaining({ cache: 'no-store' }));
+  expect(fetch).toHaveBeenCalledWith(
+    'http://127.0.0.1:5000/api/decks',
+    expect.objectContaining({ cache: 'no-store' })
+  );
 });
 
 test('search filters by name or location, and clearing restores the list', async () => {
@@ -113,8 +147,13 @@ test('occupancy refreshes from the backend every 30 seconds', async () => {
   expect(within(card('Main Deck')).getByText('255')).toBeTruthy();
 
   // Another session parked 10 cars; the database now reports 55 occupied.
-  mockFetch(true, apiDecks.map(d => d.id === 'D01' ? { ...d, occupiedSpaces: 55 } : d));
-  await act(async () => { vi.advanceTimersByTime(30000); await new Promise(r => setTimeout(r, 0)); });
+  mockFetch(true, apiDecks.map(d =>
+    d.id === 'D01' ? { ...d, occupiedSpaces: 55 } : d
+  ));
+  await act(async () => {
+    vi.advanceTimersByTime(30000);
+    await new Promise(r => setTimeout(r, 0));
+  });
   expect(within(card('Main Deck')).getByText('245')).toBeTruthy();
 });
 
@@ -125,12 +164,18 @@ test('a failed refresh keeps the last data and warns that it may be out of date'
   await act(() => new Promise(resolve => setTimeout(resolve, 0)));
 
   globalThis.fetch = vi.fn(() => Promise.reject(new Error('offline')));
-  await act(async () => { vi.advanceTimersByTime(30000); await new Promise(r => setTimeout(r, 0)); });
+  await act(async () => {
+    vi.advanceTimersByTime(30000);
+    await new Promise(r => setTimeout(r, 0));
+  });
   expect(within(card('Main Deck')).getByText('255')).toBeTruthy();
   expect(screen.getByText(/couldn.t reach the parking server/i)).toBeTruthy();
 
   mockFetch();
-  await act(async () => { vi.advanceTimersByTime(30000); await new Promise(r => setTimeout(r, 0)); });
+  await act(async () => {
+    vi.advanceTimersByTime(30000);
+    await new Promise(r => setTimeout(r, 0));
+  });
   expect(screen.queryByText(/couldn.t reach the parking server/i)).toBeNull();
 });
 
@@ -158,17 +203,19 @@ test('full driver flow: choose deck, pick spot, tap in, tap out, back to list', 
   await user.click(flow().getByRole('button', { name: /Continue with 1A-02/ }));
 
   await user.click(flow().getByRole('button', { name: /Tap in/ }));
-  expect(flow().getByText("✓ You're parked (demo)")).toBeTruthy();
+  expect(await flow().findByText("✓ You're parked")).toBeTruthy();
 
   await user.click(flow().getByRole('button', { name: /Tap out/ }));
-  expect(flow().getByText('Thanks for trying SmartPark!')).toBeTruthy();
-  expect(flow().getByText(/Duration:/).parentElement.textContent).toContain('0 minutes');
+  expect(await flow().findByText('Thanks for using SmartPark!')).toBeTruthy();
+  expect(flow().getByText(/Duration:/).parentElement.textContent).toContain('1 minutes');
 
   await user.click(flow().getByRole('button', { name: 'See spots again' }));
   expect(flow().getByText('Choose an available spot')).toBeTruthy();
 
   await user.click(flow().getByRole('button', { name: /All parking decks/ }));
-  await waitFor(() => expect(screen.queryByRole('region', { name: 'Parking simulation' })).toBeNull());
+  await waitFor(() =>
+    expect(screen.queryByRole('region', { name: 'Parking simulation' })).toBeNull()
+  );
   expect(cards()).toHaveLength(6);
 });
 
@@ -184,7 +231,10 @@ test('Nearby parking tab finds decks near a building and opens the chosen one', 
   render(<App />);
   await screen.findByText('Main Deck');
   await user.click(screen.getByRole('button', { name: 'Nearby parking' }));
-  await user.selectOptions(screen.getByRole('combobox', { name: 'Destination building' }), 'Student Union');
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: 'Destination building' }),
+    'Student Union'
+  );
   const first = screen.getAllByRole('listitem')[0];
   expect(within(first).getByText('Union Deck')).toBeTruthy();
 

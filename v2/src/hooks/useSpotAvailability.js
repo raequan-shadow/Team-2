@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { usePolledApi } from './usePolledApi.js';
 
 function mapSpotsResponse(spots) {
@@ -10,10 +11,18 @@ function mapSpotsResponse(spots) {
   }));
 }
 
-// Spot occupancy comes from the Flask/SQLite backend and refreshes with the decks.
-// spots is undefined while loading and null if the spot data can't be loaded.
-// If a later refresh fails, the last loaded spots are kept.
 export function useSpotAvailability() {
-  const { data, failed } = usePolledApi('/api/spots', mapSpotsResponse);
-  return failed ? null : data;
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  const { data, failed } = usePolledApi(
+    '/api/spots',
+    mapSpotsResponse,
+    undefined,
+    refreshKey
+  );
+
+  return {
+    spots: failed ? null : data,
+    refresh: () => setRefreshKey(current => current + 1),
+  };
 }

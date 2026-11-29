@@ -3,6 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { availableSpaces } from '../utils/parkingLogic.js';
 import { spotsByLevel } from '../utils/spotLogic.js';
 import { useSpotAvailability } from '../hooks/useSpotAvailability.js';
+import { API_BASE_URL } from '../hooks/usePolledApi.js';
 
 export default function ParkingFlow({ deck, onBack }) {
   const [step, setStep] = useState('choose');
@@ -10,8 +11,11 @@ export default function ParkingFlow({ deck, onBack }) {
   const [startedAt, setStartedAt] = useState(null);
   const [endedAt, setEndedAt] = useState(null);
   const [level, setLevel] = useState(null);
+  const [sessionId, setSessionId] = useState(null);
+  const [actionError, setActionError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const allSpots = useSpotAvailability();
+  const { spots: allSpots, refresh } = useSpotAvailability();
 
   // Reset the parking flow when the user selects another deck.
   useEffect(() => {
@@ -20,6 +24,9 @@ export default function ParkingFlow({ deck, onBack }) {
     setStartedAt(null);
     setEndedAt(null);
     setLevel(null);
+    setSessionId(null);
+    setActionError('');
+    setIsSubmitting(false);
   }, [deck?.id]);
 
   // Organize parking spots by floor.
@@ -41,7 +48,6 @@ export default function ParkingFlow({ deck, onBack }) {
   const spotLevel = selected?.level ?? currentLevel;
 
   // Find available alternatives in the same parking deck.
-  // Prefer spots on the same floor as the original selection.
   const alternatives = Array.isArray(allSpots)
     ? allSpots
         .filter(spot =>
@@ -87,12 +93,113 @@ export default function ParkingFlow({ deck, onBack }) {
         )
       : 0;
 
+  // Read the backend response and report useful errors.
+  async function readResponse(response) {
+    let body = {};
+
+    try {
+      body = await response.json();
+    } catch {
+      // The backend may return an empty or non-JSON response.
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        body.error || body.message ||
+        `Request failed with status ${response.status}`
+      );
+    }
+
+    return body;
+  }
+
+  // Create a persistent parking session in the backend.
+  async function handleTapIn() {
+    if (!spotId || !deck?.id || isSubmitting) return;
+
+    setIsSubmitting(true);
+    setActionError('');
+
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/sessions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          spot_id: spotId,
+          deck_id: deck.id,
+        }),
+      });
+
+      const session = await readResponse(response);
+
+      if (!session.session_id || !session.started_at) {
+        throw new Error('The server returned an incomplete parking session.');
+      }
+
+      setSessionId(session.session_id);
+      setStartedAt(new Date(session.started_at));
+      setEndedAt(null);
+      setStep('parked');
+
+      // Retrieve the latest spot availability.
+      refresh();
+    } catch (error) {
+      setActionError(
+        error.message || 'Could not start your parking session.'
+      );
+      refresh();
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  // End the persistent parking session in the backend.
+  async function handleTapOut() {
+    if (!sessionId || isSubmitting) return;
+
+    setIsSubmitting(true);
+    setActionError('');
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/sessions/${encodeURIComponent(sessionId)}/end`,
+        {
+          method: 'PATCH',
+        }
+      );
+
+      const session = await readResponse(response);
+
+      if (!session.ended_at) {
+        throw new Error('The server did not confirm that the session ended.');
+      }
+
+      setEndedAt(new Date(session.ended_at));
+      setStep('summary');
+
+      // Retrieve the latest spot availability.
+      refresh();
+    } catch (error) {
+      setActionError(
+        error.message || 'Could not end your parking session.'
+      );
+      refresh();
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
   const reset = () => {
     setStep('choose');
     setSpotId(null);
     setStartedAt(null);
     setEndedAt(null);
     setLevel(null);
+    setSessionId(null);
+    setActionError('');
+    refresh();
   };
 
   return (
@@ -113,6 +220,12 @@ export default function ParkingFlow({ deck, onBack }) {
           {deck.name}
           {step !== 'choose' ? ` · Level ${spotLevel}` : ''}
         </p>
+
+        {actionError && (
+          <p className="unavailable-note" role="alert">
+            {actionError}
+          </p>
+        )}
 
         {/* STEP 1: Choose a parking spot */}
         {step === 'choose' && (
@@ -138,6 +251,10 @@ export default function ParkingFlow({ deck, onBack }) {
             {allSpots === undefined ? (
               <p className="flow-muted" role="status">
                 Loading individual spaces...
+              </p>
+            ) : allSpots === null ? (
+              <p className="unavailable-note" role="status">
+                Individual-space data is unavailable for this deck.
               </p>
             ) : levelNames.length === 0 ? (
               <p className="unavailable-note" role="status">
@@ -182,17 +299,16 @@ export default function ParkingFlow({ deck, onBack }) {
                           key={spot.id}
                           type="button"
                           className={`spot ${
-                            spot.occupied
-                              ? 'spot-taken'
-                              : 'spot-free'
+                            spot.occupied ? 'spot-taken' : 'spot-free'
                           } ${
-                            spotId === spot.id
-                              ? 'spot-selected'
-                              : ''
+                            spotId === spot.id ? 'spot-selected' : ''
                           }`}
                           disabled={spot.occupied || open === null}
                           aria-pressed={spotId === spot.id}
-                          onClick={() => setSpotId(spot.id)}
+                          onClick={() => {
+                            setSpotId(spot.id);
+                            setActionError('');
+                          }}
                         >
                           {spot.id}
                           <span>
@@ -215,15 +331,18 @@ export default function ParkingFlow({ deck, onBack }) {
               <strong>When you get there</strong>
               <p>
                 Drive to the selected deck and confirm the space
-                is actually open. This demonstration does not
-                reserve or verify a real parking spot.
+                is actually open. The backend checks availability
+                when you start your parking session.
               </p>
             </div>
 
             <button
               className="primary-action"
               disabled={!ready || open === null}
-              onClick={() => setStep('confirm')}
+              onClick={() => {
+                setActionError('');
+                setStep('confirm');
+              }}
             >
               Continue with {spotId || 'a spot'} →
             </button>
@@ -272,6 +391,7 @@ export default function ParkingFlow({ deck, onBack }) {
                       className="spot spot-free"
                       onClick={() => {
                         setSpotId(spot.id);
+                        setActionError('');
                         setStep('confirm');
                       }}
                     >
@@ -285,7 +405,7 @@ export default function ParkingFlow({ deck, onBack }) {
 
                 <p className="legend">
                   Same-floor alternatives are shown first.
-                  All recommendations use simulated data.
+                  Availability comes from the backend.
                 </p>
               </>
             ) : (
@@ -301,6 +421,7 @@ export default function ParkingFlow({ deck, onBack }) {
               onClick={() => {
                 setStep('choose');
                 setSpotId(null);
+                setActionError('');
               }}
             >
               Choose another spot manually
@@ -314,7 +435,7 @@ export default function ParkingFlow({ deck, onBack }) {
             <h2>Spot {spotId} is shown as free</h2>
 
             <div className="spot-hero">
-              <small>DEMO PARKING SPOT</small>
+              <small>PARKING SPOT</small>
               <strong>{spotId}</strong>
               <span>{deck.name} · Level {spotLevel}</span>
             </div>
@@ -323,27 +444,25 @@ export default function ParkingFlow({ deck, onBack }) {
               <strong>Parking instructions</strong>
               <p>
                 Go to {deck.name}, look for a safe, legal space,
-                and tap below to simulate the start of a
-                parking session.
+                and tap below to start your parking session.
               </p>
             </div>
 
             <button
               className="primary-action"
-              disabled={!ready}
-              onClick={() => {
-                setStartedAt(new Date());
-                setStep('parked');
-              }}
+              disabled={!ready || isSubmitting}
+              onClick={handleTapIn}
             >
-              Tap in · park here
+              {isSubmitting ? 'Starting session...' : 'Tap in · park here'}
             </button>
 
             <button
               className="secondary-action"
+              disabled={isSubmitting}
               onClick={() => {
                 setStep('choose');
                 setSpotId(null);
+                setActionError('');
               }}
             >
               Not here? Choose another spot
@@ -351,34 +470,29 @@ export default function ParkingFlow({ deck, onBack }) {
           </>
         )}
 
-        {/* STEP 4: Simulated parking session */}
+        {/* STEP 4: Active backend parking session */}
         {step === 'parked' && (
           <>
-            <h2>✓ You're parked (demo)</h2>
+            <h2>✓ You're parked</h2>
 
             <div className="spot-hero spot-hero-blue">
-              <small>YOUR DEMO SPOT</small>
+              <small>YOUR PARKING SPOT</small>
               <strong>{spotId}</strong>
               <span>{deck.name} · Level {spotLevel}</span>
             </div>
 
             <div className="flow-instructions">
               <p><strong>Started:</strong> {timeText(startedAt)}</p>
-              <p>
-                <strong>Status:</strong> Simulated parking
-                session in this browser tab.
-              </p>
+              <p><strong>Status:</strong> Active parking session</p>
               <p>Tap out when you're ready to leave.</p>
             </div>
 
             <button
               className="danger-action"
-              onClick={() => {
-                setEndedAt(new Date());
-                setStep('summary');
-              }}
+              disabled={isSubmitting}
+              onClick={handleTapOut}
             >
-              Tap out · I'm leaving
+              {isSubmitting ? 'Ending session...' : "Tap out · I'm leaving"}
             </button>
           </>
         )}
@@ -388,10 +502,10 @@ export default function ParkingFlow({ deck, onBack }) {
           <>
             <div className="thanks">✓</div>
 
-            <h2>Thanks for trying SmartPark!</h2>
+            <h2>Thanks for using SmartPark!</h2>
 
             <p className="flow-muted">
-              Your demonstration parking session has ended.
+              Your parking session has ended.
             </p>
 
             <div className="flow-instructions">
