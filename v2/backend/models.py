@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-#from sqlalchemy import ForeignKey, Integer, REAL, Text
-from sqlalchemy import ForeignKey, ForeignKeyConstraint, Integer, REAL, Text
+
+from sqlalchemy import ForeignKey, ForeignKeyConstraint, Index, Integer, REAL, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -31,12 +31,7 @@ class ParkingDeck(Base):
 class ParkingSpot(Base):
     __tablename__ = "parking_spots"
 
-    #spot_id: Mapped[str] = mapped_column(Text, primary_key=True, nullable=True)
-    #deck_id: Mapped[str] = mapped_column(
-        #Text,
-        #ForeignKey("parking_decks.id"),
-        #nullable=False,
-    #)
+    
 
     spot_id: Mapped[str] = mapped_column(Text, primary_key=True, nullable=False)
     deck_id: Mapped[str] = mapped_column(Text, ForeignKey("parking_decks.id"),
@@ -61,10 +56,17 @@ class ParkingSession(Base):
 
     started_at: Mapped[str] = mapped_column(Text, nullable=False)
     ended_at: Mapped[str | None] = mapped_column(Text, nullable=True)
-
+    
     __table_args__ = (
         ForeignKeyConstraint(
             ["spot_id", "deck_id"],
             ["parking_spots.spot_id", "parking_spots.deck_id"],
+        ),
+        Index(
+            "uq_active_parking_session",
+            "spot_id",
+            "deck_id",
+            unique=True,
+            sqlite_where=ended_at.is_(None),
         ),
     )

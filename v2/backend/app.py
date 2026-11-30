@@ -2,7 +2,8 @@ from datetime import datetime, timezone
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from database import SessionLocal
 
@@ -182,8 +183,24 @@ def create_parking_session():
             ended_at=None
         )
 
-        session.add(parking_session)
-        session.commit()
+        
+        try:
+            session.add(parking_session)
+            session.commit()
+
+        except IntegrityError as error:
+            session.rollback()
+
+            if (
+                "UNIQUE constraint failed: "
+                "parking_sessions.spot_id, parking_sessions.deck_id"
+                in str(error.orig)
+            ):
+                return jsonify({
+                    "error": "Parking spot has an active session"
+                }), 409
+
+            raise
 
         return jsonify({
             "session_id": parking_session.session_id,
