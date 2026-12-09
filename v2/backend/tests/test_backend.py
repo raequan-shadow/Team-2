@@ -12,8 +12,9 @@ from sqlalchemy.orm import sessionmaker
 
 import app
 import init_db
+import migrate_sessions
 from database import create_database_engine
-from models import Base, ParkingDeck, ParkingSpot
+from models import Base, ParkingDeck, ParkingSession, ParkingSpot
 
 
 class BackendTests(unittest.TestCase):
@@ -148,7 +149,7 @@ class BackendTests(unittest.TestCase):
             reopened_sessions = sessionmaker(bind=reopened_engine)
             with reopened_sessions() as session:
                 deck = session.get(ParkingDeck, "D01")
-                spot = session.get(ParkingSpot, "1A-01")
+                spot = session.get(ParkingSpot, ("1A-01", "D01"))
                 self.assertEqual(deck.name, "Main Deck")
                 self.assertEqual(spot.deck_id, deck.id)
                 self.assertEqual(spot.deck.name, "Main Deck")
@@ -194,10 +195,16 @@ class BackendTests(unittest.TestCase):
         )
         self.assertEqual(
             [column["nullable"] for column in spot_columns],
-            [True, False, True, True, False],
+            [False, False, True, True, False],
         )
-        self.assertEqual(inspector.get_pk_constraint("parking_decks")["constrained_columns"], ["id"])
-        self.assertEqual(inspector.get_pk_constraint("parking_spots")["constrained_columns"], ["spot_id"])
+        self.assertEqual(
+            inspector.get_pk_constraint("parking_decks")["constrained_columns"],
+            ["id"],
+        )
+        self.assertEqual(
+            set(inspector.get_pk_constraint("parking_spots")["constrained_columns"]),
+            {"spot_id", "deck_id"},
+        )
         self.assertEqual(
             inspector.get_foreign_keys("parking_spots")[0]["constrained_columns"],
             ["deck_id"],
@@ -262,7 +269,7 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.get_json()[0]["name"], "Existing Deck")
             with existing_sessions() as session:
-                self.assertEqual(session.get(ParkingSpot, "1A-01").deck_id, "D01")
+                self.assertEqual(session.get(ParkingSpot, ("1A-01", "D01")).deck_id, "D01")
         finally:
             existing_engine.dispose()
 
@@ -294,7 +301,7 @@ class BackendTests(unittest.TestCase):
 
         with self.session_factory() as session:
             deck = session.get(ParkingDeck, "D01")
-            spot = session.get(ParkingSpot, "1A-01")
+            spot = session.get(ParkingSpot, ("1A-01", "D01"))
             self.assertEqual(deck.name, "Updated Main Deck")
             self.assertEqual(spot.section, "B")
             self.assertEqual(spot.occupied, 0)
@@ -333,7 +340,7 @@ class BackendTests(unittest.TestCase):
         with self.session_factory() as session:
             self.assertEqual(session.get(ParkingDeck, "D01").name, "Original Deck")
             self.assertIsNone(session.get(ParkingDeck, "D02"))
-            self.assertEqual(session.get(ParkingSpot, "1A-01").section, "A")
+            self.assertEqual(session.get(ParkingSpot, ("1A-01", "D01")).section, "A")
 
     def test_invalid_foreign_key_write_is_rejected(self):
         with self.session_factory() as session:
@@ -366,6 +373,255 @@ class BackendTests(unittest.TestCase):
             self.assertFalse(missing_path.exists())
         finally:
             missing_engine.dispose()
+
+
+    def test_session_lifecycle_updates_spot_availability_and_preserves_history(self):
+        self.add_sample_data()
+
+        response = self.client.post(
+            "/api/sessions",
+            json={"spot_id": "1A-02", "deck_id": "D01"},
+        )
+        self.assertEqual(response.status_code, 201)
+
+        created = response.get_json()
+        session_id = created["session_id"]
+        self.assertEqual(created["spot_id"], "1A-02")
+        self.assertEqual(created["deck_id"], "D01")
+        self.assertIsNotNone(created["started_at"])
+        self.assertIsNone(created["ended_at"])
+
+        retrieved = self.client.get(f"/api/sessions/{session_id}")
+        self.assertEqual(retrieved.status_code, 200)
+        self.assertEqual(retrieved.get_json()["session_id"], session_id)
+
+        spots = self.client.get("/api/spots?deckId=D01").get_json()
+        spot = next(item for item in spots if item["spot_id"] == "1A-02")
+        self.assertEqual(spot["occupied"], 1)
+
+        ended = self.client.patch(f"/api/sessions/{session_id}/end")
+        self.assertEqual(ended.status_code, 200)
+        self.assertIsNotNone(ended.get_json()["ended_at"])
+
+        spots = self.client.get("/api/spots?deckId=D01").get_json()
+        spot = next(item for item in spots if item["spot_id"] == "1A-02")
+        self.assertEqual(spot["occupied"], 0)
+
+        with self.session_factory() as session:
+            saved = session.get(ParkingSession, session_id)
+            self.assertIsNotNone(saved)
+            self.assertIsNotNone(saved.ended_at)
+
+    def test_session_creation_rejects_invalid_and_unavailable_spots(self):
+        self.add_sample_data()
+
+        malformed = self.client.post(
+            "/api/sessions",
+            data="{",
+            content_type="application/json",
+        )
+        self.assertEqual(malformed.status_code, 400)
+
+        missing_field = self.client.post(
+            "/api/sessions",
+            json={"spot_id": "1A-02"},
+        )
+        self.assertEqual(missing_field.status_code, 400)
+
+        invalid_type = self.client.post(
+            "/api/sessions",
+            json={"spot_id": 123, "deck_id": "D01"},
+        )
+        self.assertEqual(invalid_type.status_code, 400)
+
+        nonexistent = self.client.post(
+            "/api/sessions",
+            json={"spot_id": "MISSING", "deck_id": "D01"},
+        )
+        self.assertEqual(nonexistent.status_code, 404)
+
+        occupied = self.client.post(
+            "/api/sessions",
+            json={"spot_id": "1A-01", "deck_id": "D01"},
+        )
+        self.assertEqual(occupied.status_code, 409)
+
+        with self.session_factory() as session:
+            count = session.scalar(
+                select(func.count()).select_from(ParkingSession)
+            )
+        self.assertEqual(count, 0)
+
+    def test_duplicate_active_session_returns_409(self):
+        self.add_sample_data()
+
+        first = self.client.post(
+            "/api/sessions",
+            json={"spot_id": "1A-02", "deck_id": "D01"},
+        )
+        self.assertEqual(first.status_code, 201)
+
+        second = self.client.post(
+            "/api/sessions",
+            json={"spot_id": "1A-02", "deck_id": "D01"},
+        )
+        self.assertEqual(second.status_code, 409)
+
+        with self.session_factory() as session:
+            count = session.scalar(
+                select(func.count()).select_from(ParkingSession)
+            )
+        self.assertEqual(count, 1)
+
+    def test_database_unique_index_rejects_duplicate_active_sessions(self):
+        self.add_sample_data()
+
+        first = self.client.post(
+            "/api/sessions",
+            json={"spot_id": "1A-02", "deck_id": "D01"},
+        )
+        self.assertEqual(first.status_code, 201)
+
+        with self.session_factory() as session:
+            duplicate = ParkingSession(
+                spot_id="1A-02",
+                deck_id="D01",
+                started_at="2026-12-09T12:00:00+00:00",
+                ended_at=None,
+            )
+            session.add(duplicate)
+
+            with self.assertRaises(IntegrityError):
+                session.commit()
+
+            session.rollback()
+
+            count = session.scalar(
+                select(func.count()).select_from(ParkingSession)
+            )
+
+        self.assertEqual(count, 1)
+
+    def test_same_spot_identifier_in_different_decks_is_independent(self):
+        self.add_sample_data()
+
+        with self.session_factory() as session:
+            session.add(ParkingSpot(
+                spot_id="1A-02",
+                deck_id="D02",
+                level=1,
+                section="A",
+                occupied=0,
+            ))
+            session.commit()
+
+        first = self.client.post(
+            "/api/sessions",
+            json={"spot_id": "1A-02", "deck_id": "D01"},
+        )
+        second = self.client.post(
+            "/api/sessions",
+            json={"spot_id": "1A-02", "deck_id": "D02"},
+        )
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+
+        with self.session_factory() as session:
+            count = session.scalar(
+                select(func.count()).select_from(ParkingSession)
+            )
+        self.assertEqual(count, 2)
+
+    def test_csv_initialization_imports_96_spots_across_six_decks(self):
+        self.assertTrue(init_db.PARKING_CSV.exists())
+        self.assertTrue(init_db.SPOTS_CSV.exists())
+
+        init_db.initialize_database(self.database_path)
+
+        with self.session_factory() as session:
+            deck_count = session.scalar(
+                select(func.count()).select_from(ParkingDeck)
+            )
+            spot_count = session.scalar(
+                select(func.count()).select_from(ParkingSpot)
+            )
+            counts = dict(session.execute(
+                select(
+                    ParkingSpot.deck_id,
+                    func.count(ParkingSpot.spot_id),
+                ).group_by(ParkingSpot.deck_id)
+            ).all())
+
+        expected = {f"D{number:02d}": 16 for number in range(1, 7)}
+
+        self.assertEqual(deck_count, 6)
+        self.assertEqual(spot_count, 96)
+        self.assertEqual(counts, expected)
+
+        response = self.client.get("/api/spots")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.get_json()), 96)
+
+
+    def test_session_composite_foreign_key_rejects_wrong_deck(self):
+        self.add_sample_data()
+
+        with self.session_factory() as session:
+            session.add(ParkingSession(
+                spot_id="1A-02",
+                deck_id="D02",
+                started_at="2026-12-09T12:00:00+00:00",
+                ended_at=None,
+            ))
+
+            with self.assertRaises(IntegrityError):
+                session.commit()
+
+            session.rollback()
+
+            count = session.scalar(
+                select(func.count()).select_from(ParkingSession)
+            )
+
+        self.assertEqual(count, 0)
+
+    def test_session_migration_is_repeatable_and_preserves_existing_data(self):
+        self.add_sample_data()
+
+        # Simulate a corrected database that has not received the session migration.
+        ParkingSession.__table__.drop(self.engine)
+
+        with patch.object(migrate_sessions, "engine", self.engine):
+            migrate_sessions.migrate_sessions()
+            migrate_sessions.migrate_sessions()
+
+        inspector = inspect(self.engine)
+
+        self.assertTrue(inspector.has_table("parking_sessions"))
+
+        indexes = inspector.get_indexes("parking_sessions")
+        self.assertTrue(any(
+            index["name"] == "uq_active_parking_session"
+            and index["unique"]
+            for index in indexes
+        ))
+
+        with self.session_factory() as session:
+            deck_count = session.scalar(
+                select(func.count()).select_from(ParkingDeck)
+            )
+            spot_count = session.scalar(
+                select(func.count()).select_from(ParkingSpot)
+            )
+
+            deck = session.get(ParkingDeck, "D01")
+            spot = session.get(ParkingSpot, ("1A-02", "D01"))
+
+        self.assertEqual(deck_count, 2)
+        self.assertEqual(spot_count, 2)
+        self.assertEqual(deck.name, "Main Deck")
+        self.assertEqual(spot.occupied, 0)
 
     def write_csv_files(self, deck_rows, spot_rows):
         parking_path = self.directory / "parking.csv"
